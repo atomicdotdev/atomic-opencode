@@ -17,6 +17,9 @@ async function fixture(
   const root = mkdtempSync(join(tmpdir(), "atomic-plugin-test-"));
   roots.push(root);
   mkdirSync(join(root, ".atomic"));
+  // The plugin's repository probe mirrors `find_repository_root_from`: the
+  // graph database must exist, not just the `.atomic/` directory.
+  writeFileSync(join(root, ".atomic", "atomic.redb"), "");
   const calls: any[] = [];
   const $ = (strings, ...values) => ({
     nothrow: async () => {
@@ -62,6 +65,27 @@ describe("concurrent Atomic sessions", () => {
     );
     expect(f.calls[0].payload.timestamp).toBe("2026-10-25T09:26:19.100Z");
     expect(f.calls[1].payload.timestamp).toBe("2026-10-25T09:26:19.589Z");
+  });
+
+  test("v1 preserves the Stop timestamp when repository gating skips a dispatch", async () => {
+    const f = await fixture();
+    const repo = join(f.root, ".atomic", "atomic.redb");
+    let now = Date.parse("2026-10-25T09:26:19.100Z");
+    spyOn(Date, "now").mockImplementation(() => now);
+    await f.prompt("retry");
+
+    now += 489;
+    rmSync(repo);
+    await f.event("session.idle", { sessionID: "retry" });
+    expect(f.calls.some((c) => c.verb === "stop")).toBe(false);
+
+    now += 1_000;
+    writeFileSync(repo, "");
+    await f.event("session.idle", { sessionID: "retry" });
+    expect(f.calls.at(-1)).toMatchObject({
+      verb: "stop",
+      payload: { timestamp: "2026-10-25T09:26:19.589Z", turn_duration_ms: 489 },
+    });
   });
 
   test("v1 captures tool receipt times before queueing and excludes queue delay from durations", async () => {
@@ -585,6 +609,9 @@ describe("OpenCode v2 plugin", () => {
     const root = mkdtempSync(join(tmpdir(), "atomic-plugin-v2-test-"));
     roots.push(root);
     mkdirSync(join(root, ".atomic"));
+    // The plugin's repository probe mirrors `find_repository_root_from`:
+    // the graph database must exist, not just the `.atomic/` directory.
+    writeFileSync(join(root, ".atomic", "atomic.redb"), "");
     const calls: any[] = [];
     const invoke = async (json: string, verb: string) => {
       const payload = JSON.parse(json);
@@ -602,8 +629,11 @@ describe("OpenCode v2 plugin", () => {
           hooks[name] = cb;
           return { dispose: async () => {} };
         },
-        get: async () => ({
+        // Session.Info always carries location.directory (required field).
+        get: async ({ sessionID }: any) => ({
+          id: sessionID,
           model: { id: "selected-model", providerID: "selected-provider" },
+          location: { directory: root },
         }),
       },
       tool: {
@@ -686,7 +716,10 @@ describe("OpenCode v2 plugin", () => {
     const f = await fixtureV2();
     f.ctx.session.get = async () => {
       await gate;
-      return { model: { id: "model", providerID: "provider" } };
+      return {
+        model: { id: "model", providerID: "provider" },
+        location: { directory: f.root },
+      };
     };
     const prompt = f.prompt("Capture before awaiting");
     now += 60_000;
@@ -969,6 +1002,11 @@ describe("OpenCode v2 plugin", () => {
     });
     expect(foreign.ATOMIC_SESSION_ID).toBeUndefined();
     expect(foreign.ATOMIC_AGENT).toBe("opencode");
+    for (const cwd of [`${f.root}-other`, `${f.root}/../other`]) {
+      const outside = {};
+      f.hooks["shell.create.before"]({ cwd, sessionID: "ses_bind", env: outside });
+      expect(outside).toEqual({});
+    }
     await f.cleanup?.();
   });
 });
