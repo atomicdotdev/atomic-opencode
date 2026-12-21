@@ -1,4 +1,5 @@
-import { appendFileSync } from "node:fs";
+import { appendFileSync, statSync } from "node:fs";
+import { isAbsolute, relative, sep } from "node:path";
 
 /** Atomic lifecycle and provenance hooks, isolated and ordered per session. */
 
@@ -15,32 +16,75 @@ function eventTimestamp(value?) {
     : new Date(Date.now()).toISOString();
 }
 
-function atomicEnabled(directory) {
+/**
+ * Whether `directory` is an Atomic repository root, mirroring the CLI's
+ * `find_repository_root_from`: a bare `.atomic/` directory (e.g. `~/.atomic`
+ * holding only global configuration) is not a repository, so the graph
+ * database — or a linked-worktree/sandbox pointer — must be present.
+ * Filesystem-only, so it can be re-checked before every dispatch.
+ */
+function isFile(path) {
   try {
-    if (
-      Bun.spawnSync(["atomic", "--version"], { stdout: "pipe", stderr: "pipe" })
-        .exitCode !== 0
-    )
-      return false;
-    if (
-      Bun.spawnSync(["test", "-d", `${directory}/.atomic`], {
-        stdout: "pipe",
-        stderr: "pipe",
-      }).exitCode !== 0
-    )
-      return false;
+    return statSync(path).isFile();
   } catch {
     return false;
   }
-  return true;
+}
+
+function isDirectory(path) {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function repositoryAt(directory) {
+  const dot = `${directory}/.atomic`;
+  if (isDirectory(dot)) {
+    // Linked worktrees keep a pointer to the common Atomic directory.
+    if (isFile(`${dot}/repository`)) return true;
+    // Canonical repository database (current and legacy layouts).
+    if (isFile(`${dot}/atomic.redb`)) return true;
+    if (isFile(`${dot}/pristine.redb`)) return true;
+  }
+  // A sandbox working tree points at the canonical repository.
+  return isFile(`${directory}/.atomic-sandbox`);
+}
+
+/** Memoized `atomic --version` probe; only reached once a repository exists. */
+let cliAvailableResult;
+function cliAvailable() {
+  if (cliAvailableResult === undefined) {
+    try {
+      cliAvailableResult =
+        Bun.spawnSync(["atomic", "--version"], {
+          stdout: "pipe",
+          stderr: "pipe",
+        }).exitCode === 0;
+    } catch {
+      cliAvailableResult = false;
+    }
+  }
+  return cliAvailableResult;
+}
+
+function atomicEnabled(directory) {
+  // Probe the filesystem first: no repository means no CLI spawn at all.
+  return repositoryAt(directory) && cliAvailable();
 }
 
 /**
  * Per-directory turn tracker shared by the OpenCode v1 and v2 plugin APIs.
  * `invoke` runs one foreground `atomic agent hooks` command and resolves its
  * exit status; the two hosts only differ in how they spawn that command.
+ * `enabled` is re-evaluated before every dispatch so a repository that is
+ * created or removed after setup is honored without a plugin reload.
+ * `authorize`, when present, is consulted immediately before every CLI
+ * invocation (inside the session's serialized queue) with a fresh answer;
+ * a session that no longer belongs to this directory never records here.
  */
-const createTracker = (directory, invoke) => {
+const createTracker = (directory, invoke, enabled, authorize) => {
   const sessions = new Map();
   function stateFor(sid) {
     if (!sessions.has(sid))
@@ -78,6 +122,22 @@ const createTracker = (directory, invoke) => {
     } catch {}
   }
   async function hook(sid, verb, payload = {}, timestamp = eventTimestamp()) {
+    // Re-validate before every dispatch: the repository may have appeared or
+    // disappeared since this instance loaded. When it is gone, skip the
+    // dispatch entirely instead of surfacing a CLI failure on every tool call.
+    // Returns false when skipped so callers can keep their pending state.
+    if (enabled && !enabled()) return false;
+    // Ownership is authoritative only at invocation time: this runs inside
+    // the session's serialized queue, so a callback that was queued while the
+    // session still lived here is re-checked after any wait, immediately
+    // before the CLI runs. Unresolvable sessions fail closed (skip).
+    // `session-end` is exempt: the session is already gone from the host by
+    // then, so its location cannot be resolved — finalizing a session this
+    // repo actually recorded (state.started) is the designed behavior.
+    if (authorize && verb !== "session-end") {
+      if (!(await authorize(sid))) return false;
+      if (enabled && !enabled()) return false;
+    }
     const json = JSON.stringify({
       ...payload,
       session_id: sid,
@@ -90,6 +150,7 @@ const createTracker = (directory, invoke) => {
       throw new Error(
         `exit ${result.exitCode}: ${String(result.stderr).trim()}`,
       );
+    return true;
   }
   // Events can arrive while an earlier callback awaits I/O. Only callbacks
   // belonging to the same session wait on one another.
@@ -107,13 +168,20 @@ const createTracker = (directory, invoke) => {
   }
   async function start(sid, state, timestamp) {
     if (!state.started) {
-      await hook(sid, "session-start", { source: "startup" }, timestamp);
-      state.started = true;
+      // Only a dispatched session-start marks the session started: when the
+      // repository is absent the dispatch is skipped, so a repository that
+      // appears later still receives its startup dispatch.
+      state.started = await hook(
+        sid,
+        "session-start",
+        { source: "startup" },
+        timestamp,
+      );
     }
   }
   async function beginTurn(sid, state, timestamp, payload?) {
     await start(sid, state, timestamp);
-    if (state.active) return;
+    if (!state.started || state.active) return;
     // Programmatic/subagent and resumed turns need not emit chat.message.
     // A tool or model step must activate the CLI turn before it can end.
     // Do not claim activation until the foreground hook has succeeded.
@@ -121,7 +189,7 @@ const createTracker = (directory, invoke) => {
     // still waiting for its answer, retaining its original timestamp.
     const pending = payload == null ? state.pending[0] : undefined;
     const promptTimestamp = pending?.timestamp ?? timestamp;
-    await hook(
+    const dispatched = await hook(
       sid,
       "user-prompt",
       {
@@ -131,6 +199,7 @@ const createTracker = (directory, invoke) => {
       },
       promptTimestamp,
     );
+    if (!dispatched) return;
     if (pending) state.pending.shift();
     state.active = true;
     state.turnStartTime = Date.parse(promptTimestamp);
@@ -158,8 +227,12 @@ const createTracker = (directory, invoke) => {
       parent != null &&
       state.turnUser != null &&
       parent !== state.turnUser;
-    if (answersAnotherPrompt) await stopTurn(sid, state, timestamp);
+    if (answersAnotherPrompt) {
+      await stopTurn(sid, state, timestamp);
+      if (state.active) return;
+    }
     await beginTurn(sid, state, timestamp);
+    if (!state.active) return;
     if (parent != null && state.turnUser == null) state.turnUser = parent;
     state.steps.add(stepID);
   }
@@ -212,7 +285,7 @@ const createTracker = (directory, invoke) => {
       if (part.reason) totals.finish_reason = part.reason;
     }
     const turn = state.turns + 1;
-    await hook(sid, "stop", {
+    const dispatched = await hook(sid, "stop", {
       turn_number: turn,
       model: state.model,
       provider: state.provider,
@@ -232,6 +305,10 @@ const createTracker = (directory, invoke) => {
           }
         : {}),
     }, state.stopTimestamp);
+    // A skipped dispatch (no repository) retains the finished turn exactly
+    // like a failed one, so a later attempt records it once the repository
+    // exists again.
+    if (!dispatched) return;
     state.turns = turn;
     state.active = false;
     state.completedSteps = new Set(state.steps);
@@ -270,9 +347,16 @@ const createTracker = (directory, invoke) => {
 
 /** OpenCode v1 plugin: hooks returned by value, invoked with a Bun `$` shell. */
 export const AtomicHooksPlugin = async ({ directory, $ }) => {
-  if (!atomicEnabled(directory)) return {};
-  const t = createTracker(directory, async (json, verb) =>
-    $`echo ${json} | atomic agent hooks opencode ${verb} --foreground`.nothrow(),
+  if (typeof directory !== "string") return {};
+  // Hooks are always registered; each dispatch re-checks repository presence
+  // so a repository created after load is picked up without a restart, and a
+  // missing repository makes every hook a no-op (no CLI spawn, no failures).
+  const enabled = () => atomicEnabled(directory);
+  const t = createTracker(
+    directory,
+    async (json, verb) =>
+      $`echo ${json} | atomic agent hooks opencode ${verb} --foreground`.nothrow(),
+    enabled,
   );
   const { enqueue, start, beginTurn, beginStep, queuePrompt, stopTurn } = t;
   return {
@@ -374,13 +458,15 @@ export const AtomicHooksPlugin = async ({ directory, $ }) => {
         "before-tool",
         async (state, timestamp) => {
           await beginTurn(sid, state, timestamp);
+          if (!state.active) return;
           const args = output.args || {};
-          state.tools.set(input.callID, { start: Date.parse(timestamp), args });
-          await t.hook(sid, "before-tool", {
+          const dispatched = await t.hook(sid, "before-tool", {
             tool_name: input.tool,
             tool_call_id: input.callID,
             tool_input: args,
           }, timestamp);
+          if (dispatched)
+            state.tools.set(input.callID, { start: Date.parse(timestamp), args });
         },
         true,
       );
@@ -389,6 +475,7 @@ export const AtomicHooksPlugin = async ({ directory, $ }) => {
       const sid = input.sessionID;
       return enqueue(sid, "after-tool", async (state, timestamp) => {
         await beginTurn(sid, state, timestamp);
+        if (!state.active) return;
         const saved = state.tools.get(input.callID),
           args = saved?.args || {};
         const raw = output.output;
@@ -416,6 +503,7 @@ export const AtomicHooksPlugin = async ({ directory, $ }) => {
       });
     },
     "shell.env": async (input, output) => {
+      if (!enabled()) return;
       output.env.ATOMIC_AGENT = "opencode";
       output.env.ATOMIC_AGENT_VERSION = ATOMIC_AGENT_VERSION;
       // Supply session context so a work-start declaration
@@ -434,8 +522,8 @@ export const AtomicHooksPlugin = async ({ directory, $ }) => {
 };
 
 /** OpenCode v2 plugin: hooks registered on the context domains. */
-const spawnHook = (directory, json, verb) =>
-  new Promise(async (resolve) => {
+const spawnHook = async (directory, json, verb) => {
+  try {
     // `opencode run --standalone` tears down the whole process tree the
     // moment a turn completes; a foreground hook in flight would be killed
     // with it (SIGTERM, exit 143). An ignored-signal disposition survives
@@ -451,24 +539,54 @@ const spawnHook = (directory, json, verb) =>
       { stdin: "pipe", stdout: "pipe", stderr: "pipe", cwd: directory },
     );
     proc.stdin.write(json);
-    await proc.stdin.end();
     const [exitCode, stderr] = await Promise.all([
       proc.exited,
       new Response(proc.stderr).text(),
+      proc.stdin.end(),
     ]);
-    resolve({ exitCode, stderr });
-  });
+    return { exitCode, stderr };
+  } catch (error) {
+    return { exitCode: 127, stderr: String(error) };
+  }
+};
 
 const setupV2 = async (ctx, invoke) => {
   const directory = ctx.location?.directory;
-  if (typeof directory !== "string" || !atomicEnabled(directory)) return;
+  // Always register the hooks: one plugin instance loads per location, and a
+  // repository that appears later must start recording without a reload. Each
+  // dispatch re-checks repository presence, so a location with no Atomic
+  // repository stays a pure no-op — no CLI spawn, no hook failures.
+  if (typeof directory !== "string") return;
+  const enabled = () => atomicEnabled(directory);
+  // Domain hooks (prompt, tool execution) fire for every session the server
+  // runs, not only sessions at this instance's location. Ownership is
+  // resolved FRESH from Session.Info.location on every dispatch (passed to
+  // the tracker as `authorize`) — never from a cache and never from a
+  // fallback: a session that moved, or whose location cannot be resolved,
+  // must never be recorded into this location's repository. Model/provider
+  // metadata fetched alongside is presentation data, not ownership.
+  const sessionLocation = async (sid) => {
+    if (typeof sid !== "string" || !sid) return undefined;
+    try {
+      const info = await ctx.session.get({ sessionID: sid });
+      return info?.location?.directory;
+    } catch {
+      return undefined;
+    }
+  };
+  const authorize = async (sid) => (await sessionLocation(sid)) === directory;
   const t = createTracker(
     directory,
     invoke ?? ((json, verb) => spawnHook(directory, json, verb)),
+    enabled,
+    authorize,
   );
   const { enqueue, stopTurn, isStarted } = t;
   // The public event stream may not be scoped to this plugin instance's
-  // location, so only track sessions that are known to belong to it.
+  // location, so only track sessions that are known to belong to it. `known`
+  // is a non-authoritative prefilter: every CLI dispatch re-authorizes with
+  // a fresh session location, so stale entries can queue telemetry but can
+  // never write a foreign session into this repository.
   const known = new Set();
   const own = (sid) => typeof sid === "string" && !!sid && known.has(sid);
 
@@ -478,18 +596,20 @@ const setupV2 = async (ctx, invoke) => {
       "before-tool",
       async (state, timestamp) => {
         await t.beginTurn(sid, state, timestamp);
-        state.tools.set(callID, { start: Date.parse(timestamp), args });
-        await t.hook(sid, "before-tool", {
+        if (!state.active) return;
+        const dispatched = await t.hook(sid, "before-tool", {
           tool_name: tool,
           tool_call_id: callID,
           tool_input: args,
         }, timestamp);
+        if (dispatched) state.tools.set(callID, { start: Date.parse(timestamp), args });
       },
       true,
     );
   const toolAfter = (sid, tool, callID, args, toolOutput, status, exit) =>
     enqueue(sid, "after-tool", async (state, timestamp) => {
       await t.beginTurn(sid, state, timestamp);
+      if (!state.active) return;
       const saved = state.tools.get(callID);
       const truncated =
         toolOutput != null
@@ -515,22 +635,27 @@ const setupV2 = async (ctx, invoke) => {
   try {
     await ctx.session.hook("prompt", async (event) => {
       const sid = event.sessionID;
-      known.add(sid);
       return enqueue(sid, "user-prompt", async (state, timestamp) => {
-        let model, provider;
+        if (!enabled()) return;
+        let info;
         try {
-          const info = await ctx.session.get({ sessionID: sid });
-          model = info?.model?.id;
-          provider = info?.model?.providerID;
+          info = await ctx.session.get({ sessionID: sid });
         } catch {}
+        // Prefilter while reading model metadata; every dispatch still
+        // checks the current location independently.
+        if (info?.location?.directory !== directory) return;
+        known.add(sid);
+        const model = info?.model?.id;
         await t.beginTurn(sid, state, timestamp, {
           prompt: (event.prompt?.text ?? "").trim() || undefined,
-          ...(model ? { model, provider } : {}),
+          ...(model ? { model, provider: info.model.providerID } : {}),
         });
       });
     });
     await ctx.tool.hook("execute.before", (event) => {
       known.add(event.sessionID);
+      // Ownership is not decided here: the queued callback re-authorizes
+      // immediately before the CLI invocation (see createTracker).
       return toolBefore(
         event.sessionID,
         event.tool,
@@ -559,6 +684,18 @@ const setupV2 = async (ctx, invoke) => {
       );
     });
     await ctx.shell.hook("create.before", (event) => {
+      if (!enabled()) return;
+      // Scope environment injection by cwd, which is present even when the
+      // host does not supply a session ID.
+      const cwd = event.cwd;
+      if (typeof cwd !== "string" || !isAbsolute(cwd)) return;
+      const fromRoot = relative(directory, cwd);
+      if (
+        fromRoot === ".." ||
+        fromRoot.startsWith(`..${sep}`) ||
+        isAbsolute(fromRoot)
+      )
+        return;
       event.env.ATOMIC_AGENT = "opencode";
       event.env.ATOMIC_AGENT_VERSION = ATOMIC_AGENT_VERSION;
       // Same session-context contract as the v1 `shell.env` hook: a started
@@ -625,7 +762,7 @@ const setupV2 = async (ctx, invoke) => {
               if (data.model?.providerID)
                 state.provider = data.model.providerID;
               await t.beginTurn(sid, state, timestamp);
-              state.steps.add(ev.id);
+              if (state.active) state.steps.add(ev.id);
             }, false, timestamp);
             break;
           case "session.step.ended":
